@@ -1,180 +1,87 @@
 # ProtFlap
-Prediction of protein flexibility
----
+
+# Prediction of Protein Flexibility
 
 ## System Requirements
 
-- **Operating System:** Ubuntu 20.04 recommended (other compatible Linux distributions may work) 
-- **Python:** 3.10+ 
-- **CUDA Toolkit:** 12.2 (if using GPU, other compatible versions are fine).
-
-> Simply editing the scripts and installation steps will allow GPU support if desired.
-
----
+- **Operating System:** Ubuntu 20.04 recommended.
+- **Python:** 3.10+
+- **CUDA Toolkit:** 12.2 (optional, for GPU acceleration).
+- **NVIDIA GPU:** Required for GPU acceleration.
 
 ## Installation
 
-### Step 1. Install Python requirements
-All Python dependencies are listed in `requirements.txt`. 
-Install them using the helper script:
+### 1. Install Python Dependencies
+
+All required Python packages are listed in `requirements.txt`.
 
 ```bash
 ./basic_install.sh requirements.txt
-
-```
-### Step 2. Install FreeSASA
-
-ProtFlap uses FreeSASA for solvent-accessible surface area calculations.
-
-1. Download FreeSASA from GitHub:
-https://github.com/mittinatten/freesasa
-
-2. Build and install FreeSASA:
-3. Add FreeSASA to your system PATH (if needed)
-
-### Step 3. Install Tinker
-ProtFlap requires the **Tinker molecular modeling package** for energy minimization and structure preprocessing. 
-
-Download Tinker from the official website: 
-[https://dasher.wustl.edu/tinker/](https://dasher.wustl.edu/tinker/)
-
-**Setup instructions:**
-
-1. Compile Tinker following the instructions on the website. 
-2. Place your `amber99sb.prm` parameter file inside your Tinker folder. 
-3. Create your `force.key` file for the force field. **Include the following options in `force.key`:**
-
-```
-parameters /path/to/amber99sb.prm
-forcefield /path/to/amber99sb.prm
-
-openmp-threads 1
-
-verbose
-
-SOLVATE GB-HPMF
-```
-4. Update the paths in `preprocess.py` to point to your Tinker executables, `force.key`, and parameter file:
-
-```
-tinker="path/to/tinker/"
-force="path/to/force.key"
-
 ```
 
-### Preprocessing PDB Files
+### 2. Install FreeSASA
 
-All raw PDB files should be placed.
-To preprocess a PDB file:
+ProtFlap uses FreeSASA for solvent-accessible surface area (SASA) calculations.
 
+- Download: https://github.com/mittinatten/freesasa
+- Build and install following the official instructions.
+- Ensure FreeSASA is accessible through your system PATH.
+
+---
+
+## Preprocessing PDB Structures
+
+Before prediction, protein structures must undergo energy minimization and energy analysis.
+
+**Minimize a single structure:**
+
+```bash
+python preprocess.py minimize protein.pdb
 ```
-python preprocess.py -i protein.pdb -o output_folder
 
+**Minimize multiple structures:**
+
+```bash
+python preprocess_gpu.py minimize *.pdb
 ```
 
-Arguments:
+The preprocessing pipeline uses the Amber99SB force field with GB-HPMF implicit solvation and generates minimized PDB structures and residue-wise energy reports.
 
--i → Input file: Path to the PDB file you want to preprocess (e.g., protein.pdb).
+## Running ProtFlap Predictions
 
--o → Output folder: Name of the folder where all results will be saved (e.g., output_folder). The folder will be created automatically if it doesn’t exist.
+Use the minimized PDB structure as input:
 
-What the script does:
-
-Adds hydrogens and converts the PDB to Tinker XYZ format.
-
-Minimizes the structure using the Amber99SB force field.
-
-Computes per-atom and per-residue energy breakdowns.
-
-Outputs:
-
-input_energy.csv → per-atom energies
-
-input_min.csv → per-residue averaged energies
-
-✅ The original PDB file is preserved, and all intermediate files are automatically removed.
-
-
-### Running Predictions
-
-After preprocessing, run ProtFlap prediction on the minimized PDB:
-
-```
+```bash
 python predict.py -i protein_min.pdb -o predictions
-
 ```
-### Output
 
-Output
+- `-i`: Input minimized PDB file (required).
+- `-o`: Output directory (optional).
 
-Arguments:
+The output CSV contains:
 
--i → Required. Path to the minimized PDB file.
--o → Optional. Folder where the prediction CSV will be saved.
+- `residue`: Residue index.
+- `predicted_rmsf_norm`: Continuous normalized flexibility prediction.
+- `predicted_binary`: Binary classification of flexible (1) and non-flexible (0) residues.
 
-If not provided, the output CSV will be automatically saved in the same folder as the input PDB.
+If no output directory is specified, the prediction CSV is saved alongside the input PDB.
 
-The output folder will be created automatically if it does not exist.
-
-The prediction CSV contains the following columns:
-
-residue → Index of the residue in the protein chain
-predicted_rmsf_norm → Predicted normalized RMSF value (regression output from the model)
-predicted_binary → Binary classification (0 or 1) based on the threshold
-
-The predicted_rmsf_norm column represents the continuous flexibility score predicted by the model and can be used for regression analysis, plotting flexibility profiles, or downstream statistical analysis.
-
-The predicted_binary column is derived from the RMSF prediction using a threshold and is used for classification-based interpretation (flexible vs non-flexible residues).
+---
 
 ## Quickstart Example
 
-This example demonstrates a full run from raw PDB → preprocessing → prediction using the provided `5m99A02.pdb`.
+A sample structure (`1cczA01.pdb`) is provided.
 
-### Step 1. Preprocess the PDB
+**Step 1. Preprocessing**
 
-Place the raw PDB file in the folder (already included: `5m99A02.pdb`).
-
-Run the preprocessing script:
-
+```bash
+python preprocess.py minimize 1cczA01.pdb
 ```
-python preprocess.py -i 5m99A02.pdb -o example
 
+**Step 2. Prediction**
+
+```bash
+python predict.py -i 1cczA01_min.pdb -o predictions
 ```
-This will:
 
-Add hydrogens and convert the PDB to Tinker XYZ format
-
-Minimize the structure using the Amber99SB force field
-Compute per-atom and per-residue energy breakdowns
-
-Generate two output CSVs in the example folder:
-
-5m99A02_energy.csv → per-atom energies
-
-5m99A02_min.csv → per-residue averaged energies
-
-The minimized PDB will be saved as 5m99A02_min.pdb
-
-### Step 2. Run ProtFlap Prediction
-
-Use the minimized PDB as input for the prediction:
-
-```
-python predict.py -i example/5m99A02_min.pdb -o example/predictions
-
-```
-The output CSV (e.g., 5m99A02_min_predictions.csv) 
-
-**Notes**
-
-Always use the _min.pdb produced by preprocess.sh as input.
-
-The script outputs residue-level flexibility predictions.
-
-GPU support can be enabled if compatible hardware and CUDA versions are installed.
-
-
-
-
-
-
+**Note:** Always use the minimized PDB structure generated during preprocessing for ProtFlap predictions. GPU acceleration is available with compatible NVIDIA hardware and CUDA dependencies.
