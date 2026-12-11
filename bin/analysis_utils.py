@@ -206,7 +206,9 @@ def build_prediction_dataframe(
     y_pred,
     pdb_names,
     residue_indices,
-    interfaces=None
+    interfaces=None,
+    chains=None,
+    residue_numbers=None
 ):
 
     df = pd.DataFrame({
@@ -233,6 +235,18 @@ def build_prediction_dataframe(
                 dtype=float
             )
     })
+
+    # --------------------------------------------------------
+    # Chain and PDB residue number (optional)
+    # --------------------------------------------------------
+
+    if chains is not None:
+
+        df.insert(1, "Chain", np.asarray(chains))
+
+    if residue_numbers is not None:
+
+        df.insert(2, "Residue", np.asarray(residue_numbers))
 
     # --------------------------------------------------------
     # Interface
@@ -1479,7 +1493,9 @@ def run_complete_analysis(
     preprocessing_time,
     inference_time,
     output_dir=DEFAULT_OUTPUT_DIR,
-    proteome_sizes=None
+    proteome_sizes=None,
+    chains=None,
+    residue_numbers=None
 ):
 
     print()
@@ -1506,7 +1522,9 @@ def run_complete_analysis(
         y_pred,
         pdb_names,
         residue_indices,
-        interfaces
+        interfaces,
+        chains,
+        residue_numbers
     )
 
     # ========================================================

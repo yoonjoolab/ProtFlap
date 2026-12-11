@@ -1,105 +1,61 @@
 import numpy as np
 import pandas as pd
 import torch
-from .data_utils import load_rmsf_data
+
+try:
+    from .data_utils import decode_chain
+except ImportError:                      # run as plain scripts, not as a package
+    from data_utils import decode_chain
 
 
-def get_predictions(model, loader, device="cpu"):
-    """
-    Run model inference for regression and return:
-    - True RMSF values
-    - Predicted RMSF values
-    - PDB name for each residue
-    - Residue index for each residue
-    """
-
+def get_predictions(model, loader, device="cpu", return_chains=False):
+    """Run the model on a loader. Returns y_true, y_pred, pdb_names, residue_indices
+    (+ chain_codes, residue_numbers when return_chains=True), one entry per residue."""
     model.eval()
-    y_true, y_pred = [], []
-    pdb_names, residue_indices = [], []
+    y_true, y_pred, pdbs, idx, codes, nums = [], [], [], [], [], []
 
     with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
+        for b in loader:
+            b = b.to(device)
+            preds, _ = model(b.x, b.edge_index, getattr(b, "edge_attr", None),
+                             getattr(b, "batch", None))
+            n = np.diff(b.ptr.cpu().numpy())                    # nodes per graph
+            node_idx = getattr(b, "residue_indices", torch.arange(b.num_nodes)).cpu().numpy()
 
-            preds, _ = model(
-                batch.x,
-                batch.edge_index,
-                getattr(batch, "edge_attr", None),
-                getattr(batch, "batch", None)
-            )
+            y_true += b.y.cpu().numpy().ravel().tolist()
+            y_pred += preds.cpu().numpy().ravel().tolist()
+            pdbs += np.repeat(list(b.pdb_name), n).tolist()
+            idx += node_idx.tolist()
+            codes += (b.chain_codes.cpu().numpy() if hasattr(b, "chain_codes")
+                      else np.zeros(b.num_nodes, dtype=int)).tolist()
+            nums += (b.residue_numbers.cpu().numpy() if hasattr(b, "residue_numbers")
+                     else node_idx).tolist()
 
-            batch_targets = batch.y.cpu().numpy().flatten()
-            batch_preds = preds.cpu().numpy().flatten()
-
-            y_true.extend(batch_targets)
-            y_pred.extend(batch_preds)
-
-            # Handle batched graphs correctly
-            ptr = batch.ptr.cpu().numpy()
-
-            # residue indices must already be stored in Data object
-            if hasattr(batch, "residue_indices") and batch.residue_indices is not None:
-                batch_residue_indices = batch.residue_indices.cpu().numpy()
-            else:
-                batch_residue_indices = np.arange(len(batch_targets))
-
-            batch_pdb_names = getattr(batch, "pdb_name", "Unknown")
-
-            # PyG usually keeps pdb_name as a list for batched graphs
-            if not isinstance(batch_pdb_names, (list, tuple, np.ndarray)):
-                batch_pdb_names = [batch_pdb_names]
-
-            for i in range(len(batch_pdb_names)):
-                start = ptr[i]
-                end = ptr[i + 1]
-                n_nodes = end - start
-
-                pdb_names.extend([batch_pdb_names[i]] * n_nodes)
-                residue_indices.extend(batch_residue_indices[start:end].tolist())
-
-    return (
-        np.array(y_true),
-        np.array(y_pred),
-        pdb_names,
-        residue_indices
-    )
+    out = (np.array(y_true), np.array(y_pred), pdbs, idx)
+    return out + (codes, nums) if return_chains else out
 
 
-def compare_rmsf_and_predictions(pdb_names, residue_indices, y_true, y_pred):
-    """
-    Create a CSV-ready DataFrame with:
-    - Actual RMSF from CSV
-    - Model target RMSF
-    - Predicted RMSF
-    - One row per residue per PDB
-    """
+def compare_rmsf_and_predictions(pdb_names, residue_indices, y_true, y_pred,
+                                 chain_codes=None, residue_numbers=None):
+    """One row per residue: PDB_Name, Chain, Residue, Residue_Index,
+    Target_RMSF_norm, Predicted_RMSF_norm."""
+    if chain_codes is None:
+        chain_codes = [0] * len(pdb_names)
+    if residue_numbers is None:
+        residue_numbers = residue_indices
+
     results = []
-
-    for pdb_name, res_idx, true_val, pred_val in zip(pdb_names, residue_indices, y_true, y_pred):
-        rmsf_values = load_rmsf_data(pdb_name)
-
-        csv_val = None
-        if rmsf_values is not None and isinstance(rmsf_values, (list, np.ndarray)):
-            if 0 <= int(res_idx) < len(rmsf_values):
-                csv_val = float(rmsf_values[int(res_idx)])
-            else:
-                print(
-                    f"Warning: Residue index {res_idx} out of bounds for "
-                    f"{pdb_name} (length {len(rmsf_values)})"
-                )
-        else:
-            print(f"Warning: load_rmsf_data for {pdb_name} returned invalid data.")
-
+    for pdb_name, res_idx, true_val, pred_val, code, res_num in zip(
+            pdb_names, residue_indices, y_true, y_pred, chain_codes, residue_numbers):
         results.append({
             "PDB_Name": pdb_name,
+            "Chain": decode_chain(code),
+            "Residue": int(res_num),
             "Residue_Index": int(res_idx),
-            "Actual_RMSF_CSV": csv_val,
-            "Target_RMSF": float(true_val),
-            "Predicted_RMSF": float(pred_val)
+            "Target_RMSF_norm": float(true_val),
+            "Predicted_RMSF_norm": float(pred_val),
         })
 
-    df = pd.DataFrame(results)
-    df.sort_values(by=["PDB_Name", "Residue_Index"], inplace=True)
-    df.reset_index(drop=True, inplace=True)
-
-    return df
+    return (pd.DataFrame(results)
+            .sort_values(["PDB_Name", "Residue_Index"])
+            .reset_index(drop=True))
