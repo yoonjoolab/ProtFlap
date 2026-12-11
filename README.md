@@ -36,13 +36,13 @@ Before prediction, protein structures must undergo energy minimization and energ
 **Minimize a single structure:**
 
 ```bash
-python preprocess.py minimize protein.pdb
+python preprocess.py minimize protein.pdb -k force.key
 ```
 
 **Minimize multiple structures:**
 
 ```bash
-python preprocess_gpu.py minimize *.pdb
+python preprocess.py minimize *.pdb -k force.key
 ```
 
 The preprocessing pipeline uses the Amber99SB force field with GB-HPMF implicit solvation and generates minimized PDB structures and residue-wise energy reports.
@@ -75,7 +75,7 @@ A sample structure (`1cczA01.pdb`) is provided.
 **Step 1. Preprocessing**
 
 ```bash
-python preprocess.py minimize 1cczA01.pdb
+python preprocess.py minimize 1cczA01.pdb -k force.key
 ```
 
 **Step 2. Prediction**
