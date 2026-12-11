@@ -1,493 +1,248 @@
-
+#!/usr/bin/env python3
+import argparse
+import ast
+import glob
 import os
+import shutil
 import time
-import torch
+import traceback
+
 import numpy as np
 import pandas as pd
-
-from torch_geometric.loader import DataLoader
-from torch_geometric.data import Data, Batch
-
+import torch
+from openmm.app import PDBFile
+from pdbfixer import PDBFixer
 from sklearn.preprocessing import StandardScaler
+from torch_geometric.data import Batch, Data
 
-from bin.train_val import load_and_present_pdb
+from bin.data_utils import norm_chain
 from bin.gnn_model import NodeMLP_GCN
+from bin.train_val import N_FEATURES, load_and_present_pdb
 
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}", flush=True)
 
-# =====================================================
-# DEVICE
-# =====================================================
-device = "cuda" if torch.cuda.is_available() else "cpu"
-
-
-# =====================================================
-# CONFIG
-# =====================================================
 MODEL_PATH = "models/best_model_cv.pth"
 PARAMETER_PATH = "models/best_hyperparameters.txt"
-
 BINARY_THRESHOLD = 0.0
+ADD_MISSING_RESIDUES = False      # inserting residues would change the numbering
+ADD_MISSING_ATOMS = True
+REQUIRED = ["hidden_dim", "num_gcn_layers", "dropout", "residual", "batch_norm", "activation", "use_bias"]
 
 
-# =====================================================
-# LOAD HYPERPARAMETERS
-# =====================================================
-def load_hyperparameters(filepath):
-
-    if not os.path.exists(filepath):
-        raise FileNotFoundError(
-            f"Hyperparameter file not found: {filepath}"
-        )
-
+def load_hyperparameters(path):
+    """Read 'key: value' (or 'key = value') lines."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Hyperparameter file not found: {path}")
     params = {}
-
-    with open(filepath, "r") as file:
-        for line in file:
-
-            line = line.strip()
-
-            if not line or line.startswith("#"):
-                continue
-
-            if ":" in line:
-                key, value = line.split(":", 1)
-
-            elif "=" in line:
-                key, value = line.split("=", 1)
-
-            else:
-                continue
-
-            key = key.strip()
-            value = value.strip().strip("\"'")
-
-            if value.lower() in ("true", "false"):
-                value = value.lower() == "true"
-
-            elif value.lower() in ("none", "null"):
-                value = None
-
-            else:
-                try:
-                    if any(char in value.lower() for char in (".", "e")):
-                        value = float(value)
-                    else:
-                        value = int(value)
-
-                except ValueError:
-                    pass
-
-            params[key] = value
-
-    required_params = [
-        "hidden_dim",
-        "num_gcn_layers",
-        "dropout",
-        "residual",
-        "batch_norm",
-        "activation",
-        "use_bias",
-    ]
-
-    missing = [
-        key for key in required_params
-        if key not in params
-    ]
-
+    for line in open(path):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sep = ":" if ":" in line else "=" if "=" in line else None
+        if sep is None:
+            continue
+        key, value = (t.strip() for t in line.split(sep, 1))
+        value = value.strip("\"'")
+        if value.lower() in ("true", "false"):
+            value = value.lower() == "true"
+        elif value.lower() in ("none", "null"):
+            value = None
+        else:
+            try:
+                value = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                pass
+        params[key] = value
+    missing = [k for k in REQUIRED if k not in params]
     if missing:
-        raise ValueError(
-            f"Missing required hyperparameters in {filepath}: {missing}"
-        )
-
+        raise ValueError(f"Missing required hyperparameters in {path}: {missing}")
     return params
 
 
-# =====================================================
-# BUILD DATASET FROM SINGLE PDB
-# =====================================================
-def build_dataset_from_single_pdb(pdb_file: str):
-
-    pdb_file = os.path.abspath(pdb_file)
-    pdb_dir = os.path.dirname(pdb_file)
-    pdb_name = os.path.splitext(os.path.basename(pdb_file))[0]
-
-    csv_file = os.path.join(
-        pdb_dir,
-        f"{pdb_name}.csv"
-    )
-
-    if not os.path.exists(csv_file):
-        raise FileNotFoundError(
-            f"Required CSV file not found: {csv_file}"
-        )
-
-    result = load_and_present_pdb(pdb_file)
-
-    if result is None:
-        return []
-
-    node_features_tensor, protein_graphs, node_features_dict = result
-
-    all_x = []
-    src_list, dst_list, edge_weights = [], [], []
-
-    node_offset = 0
-
-    # =====================================================
-    # NODE FEATURES AND EDGES
-    # =====================================================
-    for chain_id, G in protein_graphs.items():
-
-        n = G.number_of_nodes()
-
-        if n == 0:
-            continue
-
-        # NODE FEATURES
-        x_chain = np.array([
-            node_features_dict[chain_id][i]
-            for i in range(n)
-        ])
-
-        scaler_x = StandardScaler()
-        x_chain = scaler_x.fit_transform(x_chain)
-
-        all_x.append(x_chain)
-
-        # EDGES
-        for u, v, attrs in G.edges(data=True):
-
-            dist = attrs.get("distance", 15.0)
-            weight = 1.0 / (dist + 1e-6)
-
-            src_list.extend([
-                u + node_offset,
-                v + node_offset
-            ])
-
-            dst_list.extend([
-                v + node_offset,
-                u + node_offset
-            ])
-
-            edge_weights.extend([
-                weight,
-                weight
-            ])
-
-        node_offset += n
-
-    if len(all_x) == 0:
-        return []
-
-    x = np.vstack(all_x)
-    total_nodes = x.shape[0]
-
-    x = torch.tensor(
-        x,
-        dtype=torch.float
-    )
-
-    # =====================================================
-    # EDGE TENSOR
-    # =====================================================
-    if len(src_list) == 0:
-
-        edge_index = torch.arange(
-            total_nodes,
-            dtype=torch.long
-        ).repeat(2, 1)
-
-        edge_attr = torch.ones(
-            edge_index.size(1),
-            dtype=torch.float
-        )
-
-    else:
-
-        edge_index = torch.tensor(
-            [src_list, dst_list],
-            dtype=torch.long
-        )
-
-        edge_attr = torch.tensor(
-            edge_weights,
-            dtype=torch.float
-        )
-
-    # =====================================================
-    # BUILD GRAPH
-    # =====================================================
-    data = Data(
-        x=x,
-        edge_index=edge_index,
-        edge_attr=edge_attr
-    )
-
-    data.pdb_name = pdb_name
-
-    data.residue_indices = torch.arange(
-        total_nodes,
-        dtype=torch.long
-    )
-
-    return [data]
-
-
-# =====================================================
-# PREDICTION FUNCTION
-# =====================================================
-def predict_single_pdb(pdb_file, outdir=None, hyperparams=None):
-
-    start_time = time.perf_counter()
-
-    pdb_name = os.path.splitext(
-        os.path.basename(pdb_file)
-    )[0]
-
-    print(f"Processing: {pdb_name}.pdb", flush=True)
-
+def fix_pdb_in_place(pdb_file, backup=True):
+    """Add missing atoms with PDBFixer. The file is replaced only after a successful write;
+    the original is kept once as NAME.pdb.orig."""
+    tmp = os.path.join(os.path.dirname(pdb_file), f".pdbfixer_tmp_{os.path.basename(pdb_file)}")
+    print(f"Fixing PDB: {os.path.basename(pdb_file)}", flush=True)
     try:
-
-        # -----------------------------
-        # LOAD HYPERPARAMETERS
-        # -----------------------------
-        if hyperparams is None:
-            hyperparams = load_hyperparameters(
-                PARAMETER_PATH
-            )
-
-        pdb_file = os.path.abspath(pdb_file)
-        folder = os.path.dirname(pdb_file)
-
-        # -----------------------------
-        # LOAD DATA
-        # -----------------------------
-        dataset = build_dataset_from_single_pdb(
-            pdb_file
-        )
-
-        if len(dataset) == 0:
-            raise ValueError("No graphs found")
-
-        in_node_feats = dataset[0].x.size(1)
-
-        # -----------------------------
-        # LOAD MODEL
-        # -----------------------------
-        model = NodeMLP_GCN(
-            in_node_feats,
-            hidden_dim=hyperparams["hidden_dim"],
-            num_gcn_layers=hyperparams["num_gcn_layers"],
-            dropout=hyperparams["dropout"],
-            use_residual=hyperparams["residual"],
-            use_batch_norm=hyperparams["batch_norm"],
-            activation=hyperparams["activation"],
-            use_bias=hyperparams["use_bias"],
-        ).to(device)
-
-        if not os.path.exists(MODEL_PATH):
-            raise FileNotFoundError(
-                f"Model not found: {MODEL_PATH}"
-            )
-
-        model.load_state_dict(
-            torch.load(
-                MODEL_PATH,
-                map_location=device,
-                weights_only=True
-            )
-        )
-
-        model.eval()
-
-        # -----------------------------
-        # DATA LOADER
-        # -----------------------------
-        loader = DataLoader(
-            dataset,
-            batch_size=16,
-            shuffle=False,
-            collate_fn=Batch.from_data_list
-        )
-
-        # -----------------------------
-        # INFERENCE
-        # -----------------------------
-        all_preds = []
-
-        with torch.no_grad():
-
-            for batch in loader:
-
-                batch = batch.to(device)
-
-                batch_idx = (
-                    batch.batch
-                    if hasattr(batch, "batch")
-                    else torch.zeros(
-                        batch.x.size(0),
-                        dtype=torch.long,
-                        device=device
-                    )
-                )
-
-                preds, _ = model(
-                    batch.x,
-                    batch.edge_index,
-                    getattr(batch, "edge_attr", None),
-                    batch_idx
-                )
-
-                all_preds.extend(
-                    preds.cpu().numpy().flatten()
-                )
-
-        y_pred = np.array(all_preds)
-
-        # -----------------------------
-        # OUTPUT
-        # -----------------------------
-        residue_indices = np.arange(
-            1,
-            len(y_pred) + 1
-        )
-
-        binary = (
-            y_pred >= BINARY_THRESHOLD
-        ).astype(int)
-
-        if outdir is None:
-            outdir = folder
-        else:
-            os.makedirs(
-                outdir,
-                exist_ok=True
-            )
-
-        out_csv = os.path.join(
-            outdir,
-            f"{pdb_name}_predictions.csv"
-        )
-
-        df = pd.DataFrame({
-            "PDB_Name": pdb_name,
-            "Residue_Index": residue_indices,
-            "Predicted_RMSF_Norm": y_pred,
-            "Predicted_Binary": binary
-        })
-
-        df.to_csv(
-            out_csv,
-            index=False
-        )
-
+        fixer = PDBFixer(filename=pdb_file)
+        fixer.findMissingResidues()
+        if not ADD_MISSING_RESIDUES:
+            fixer.missingResidues = {}
+        fixer.findMissingAtoms()
+        print(f"Missing atoms: {sum(len(a) for a in fixer.missingAtoms.values())}", flush=True)
+        print(f"Missing terminal atoms: {sum(len(a) for a in fixer.missingTerminals.values())}", flush=True)
+        if ADD_MISSING_ATOMS:
+            fixer.addMissingAtoms()
+        with open(tmp, "w") as handle:
+            PDBFile.writeFile(fixer.topology, fixer.positions, handle, keepIds=True)
+        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            raise RuntimeError("PDBFixer produced an empty output file.")
+        if backup and not os.path.exists(pdb_file + ".orig"):
+            shutil.copy2(pdb_file, pdb_file + ".orig")
+        os.replace(tmp, pdb_file)
+    except Exception as error:
+        raise RuntimeError(f"PDBFixer failed for {pdb_file}: {error}") from error
     finally:
-
-        elapsed_time = time.perf_counter() - start_time
-
-        print(
-            f"Finished: {pdb_name} | "
-            f"Time: {elapsed_time:.2f} seconds",
-            flush=True
-        )
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
-# =====================================================
-# MAIN: PROCESS ONE OR MULTIPLE PDB FILES
-# =====================================================
-if __name__ == "__main__":
+def find_csv(pdb_file):
+    """Energy CSV beside the PDB: NAME.csv or NAME_residues.csv."""
+    base = os.path.splitext(pdb_file)[0]
+    return next((c for c in (base + ".csv", base + "_residues.csv") if os.path.isfile(c)), None)
 
-    import argparse
-    import glob
-    import time
 
-    parser = argparse.ArgumentParser(
-        description="Predict RMSF for one or multiple PDB files"
-    )
+def read_residue_names(pdb_file):
+    """{(chain, residue number): residue name} from the ATOM records of the first model."""
+    names = {}
+    for line in open(pdb_file):
+        if line.startswith("ENDMDL"):
+            break
+        if line.startswith("ATOM"):
+            names.setdefault((norm_chain(line[21]), int(line[22:26])), line[17:20].strip())
+    return names
 
-    parser.add_argument(
-        "-i",
-        "--input",
-        nargs="+",
-        required=True,
-        help="One or more PDB files or wildcard patterns"
-    )
 
-    parser.add_argument(
-        "-o",
-        "--output",
-        default=None
-    )
+def build_graph(pdb_file):
+    """(Data, labels) for one PDB; labels[i] = (chain, residue number, residue name) of node i."""
+    name = os.path.splitext(os.path.basename(pdb_file))[0]
+    csv_file = find_csv(pdb_file)
+    if csv_file is None:
+        raise FileNotFoundError(f"Energy CSV not found beside the PDB: {name}.csv or {name}_residues.csv")
+    chains = load_and_present_pdb(pdb_file, csv_file)
+    if not chains:
+        return None, []
 
+    names = read_residue_names(pdb_file)
+    x, labels, src, dst, weight, offset = [], [], [], [], [], 0
+    for feats, keys, i, j, dist in chains:
+        x.append(StandardScaler().fit_transform(feats))              # scaled per chain, as in training
+        labels += [(chain or "-", str(num), names.get((chain, num), "NA")) for chain, num in keys]
+        src += [i + offset, j + offset]
+        dst += [j + offset, i + offset]
+        weight += [1 / (dist + 1e-6)] * 2
+        offset += len(keys)
+
+    edge_index = torch.tensor(np.vstack([np.concatenate(src), np.concatenate(dst)]), dtype=torch.long)
+    edge_attr = torch.tensor(np.concatenate(weight), dtype=torch.float)
+    if edge_index.size(1) == 0:                                      # no edges: self loops
+        edge_index, edge_attr = torch.arange(offset).repeat(2, 1), torch.ones(offset)
+
+    data = Data(x=torch.tensor(np.vstack(x), dtype=torch.float), edge_index=edge_index, edge_attr=edge_attr)
+    data.pdb_name = name
+    return data, labels
+
+
+def predict_single_pdb(pdb_file, model, outdir=None, fix=True, backup=True):
+    start = time.perf_counter()
+    name = os.path.splitext(os.path.basename(pdb_file))[0]
+    print(f"\nProcessing: {os.path.basename(pdb_file)}", flush=True)
+    try:
+        if fix:
+            fix_pdb_in_place(pdb_file, backup)
+        data, labels = build_graph(pdb_file)
+        if data is None:
+            raise ValueError("No graph could be built for this PDB (see the log above).")
+
+        batch = Batch.from_data_list([data]).to(device)
+        with torch.no_grad():
+            preds, _ = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        y_pred = preds.cpu().numpy().ravel()
+        if len(y_pred) != len(labels):
+            raise ValueError(f"{len(y_pred)} predictions but {len(labels)} residue labels.")
+
+        outdir = outdir or os.path.dirname(pdb_file)
+        os.makedirs(outdir, exist_ok=True)
+        out_csv = os.path.join(outdir, f"{name}_predictions.csv")
+        pd.DataFrame({
+            "PDB_Name": name,
+            "Chain": [l[0] for l in labels],
+            "Residue_Number": [l[1] for l in labels],
+            "Residue_Name": [l[2] for l in labels],
+            "Residue_Index": np.arange(1, len(y_pred) + 1),          # running index over all chains
+            "Predicted_RMSF_Norm": y_pred,
+            "Predicted_Binary": (y_pred >= BINARY_THRESHOLD).astype(int),
+        }).to_csv(out_csv, index=False)
+        print(f"Prediction saved: {out_csv}\nPredicted residues: {len(y_pred)} "
+              f"in {len({l[0] for l in labels})} chain(s)", flush=True)
+    finally:
+        print(f"Finished: {name} | Time: {time.perf_counter() - start:.2f} seconds", flush=True)
+
+
+def resolve_input(item):
+    """PDB files for one -i argument: a file, directory, wildcard, or a partial name.
+    '1cczA' -> 1cczA.pdb if it exists, otherwise '1cc' -> 1cczA.pdb, 1cczB.pdb ...
+    (names that start with the text first, then names that contain it)."""
+    item = os.path.abspath(os.path.expanduser(item))
+    if os.path.isdir(item):
+        return glob.glob(os.path.join(item, "*.pdb"))
+    folder, stem = glob.escape(os.path.dirname(item)), os.path.basename(item)
+    for pattern in (item, item + ".pdb", f"{folder}/{stem}*.pdb", f"{folder}/*{stem}*.pdb"):
+        matches = [p for p in glob.glob(pattern) if os.path.isfile(p) and p.lower().endswith(".pdb")]
+        if matches:
+            return matches
+    return []
+
+
+def collect_pdb_files(items):
+    """All PDB files for the -i arguments (sorted, no duplicates)."""
+    found = []
+    for item in items:
+        matches = resolve_input(item)
+        if not matches:
+            print(f"Skipping: no PDB found for '{item}'", flush=True)
+        elif not os.path.exists(item) and not glob.has_magic(item):
+            print(f"'{item}' matched: {', '.join(sorted(os.path.basename(p) for p in matches))}", flush=True)
+        found += matches
+    return sorted({os.path.abspath(p) for p in found if not os.path.basename(p).startswith(".pdbfixer_tmp_")})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-i", "--input", nargs="+", required=True,
+                        help="PDB file(s), directory/ies, wildcard(s) such as *.pdb, or the start of a name "
+                             "(e.g. 1cc -> 1cczA.pdb).")
+    parser.add_argument("-o", "--output", default=None,
+                        help="Output directory for prediction CSVs (default: beside each PDB).")
+    parser.add_argument("--no-fix", action="store_true", help="Skip PDBFixer and use the PDB as it is.")
+    parser.add_argument("--no-backup", action="store_true",
+                        help="Do not keep NAME.pdb.orig when PDBFixer rewrites a PDB.")
     args = parser.parse_args()
 
-    # -------------------------------------------------
-    # EXPAND WILDCARDS AND COLLECT PDB FILES
-    # -------------------------------------------------
-    pdb_files = []
-
-    for item in args.input:
-
-        matches = glob.glob(item)
-
-        if matches:
-            pdb_files.extend(matches)
-        elif os.path.isfile(item):
-            pdb_files.append(item)
-        else:
-            print(f"Skipping: no matching file found for {item}")
-
-    # Keep only minimized PDB files and remove duplicates
-    pdb_files = list(dict.fromkeys(
-        os.path.abspath(pdb)
-        for pdb in pdb_files
-        if os.path.isfile(pdb)
-        and os.path.basename(pdb).endswith("_min.pdb")
-    ))
-
+    for path in (MODEL_PATH, PARAMETER_PATH):
+        if not os.path.isfile(path):
+            raise SystemExit(f"File not found: {path}")
+    pdb_files = collect_pdb_files(args.input)
     if not pdb_files:
-        raise SystemExit("No *_min.pdb files found.")
+        raise SystemExit("No .pdb files found. Provide a PDB file, wildcard, or directory.")
 
-    # -------------------------------------------------
-    # PROCESS FILES ONE BY ONE
-    # -------------------------------------------------
-    total_start = time.perf_counter()
-    successful = 0
-    failed = 0
+    p = load_hyperparameters(PARAMETER_PATH)
+    model = NodeMLP_GCN(
+        in_node_feats=N_FEATURES, hidden_dim=p["hidden_dim"], num_gcn_layers=p["num_gcn_layers"],
+        dropout=p["dropout"], use_residual=p["residual"], use_batch_norm=p["batch_norm"],
+        activation=p["activation"], use_bias=p["use_bias"]).to(device)
+    model.load_state_dict(torch.load(MODEL_PATH, map_location=device, weights_only=True))
+    model.eval()
 
-    print(f"Found {len(pdb_files)} minimized PDB files.")
-
-    for index, pdb_file in enumerate(pdb_files, start=1):
-
-        print(
-            f"\n[{index}/{len(pdb_files)}] "
-            f"Processing: {os.path.basename(pdb_file)}",
-            flush=True
-        )
-
+    print(f"\nFound {len(pdb_files)} PDB file(s). PDBFixer: {not args.no_fix} | "
+          f"add missing residues: {ADD_MISSING_RESIDUES} | add missing atoms: {ADD_MISSING_ATOMS}", flush=True)
+    start, failed = time.perf_counter(), 0
+    for k, pdb_file in enumerate(pdb_files, 1):
+        print(f"\n{'=' * 65}\n[{k}/{len(pdb_files)}] {os.path.basename(pdb_file)}\n{'=' * 65}", flush=True)
         try:
-            predict_single_pdb(
-                pdb_file,
-                args.output
-            )
-            successful += 1
-
+            predict_single_pdb(pdb_file, model, args.output, not args.no_fix, not args.no_backup)
         except Exception as error:
             failed += 1
-            print(
-                f"Failed: {os.path.basename(pdb_file)} | {error}",
-                flush=True
-            )
+            print(f"\nFAILED: {os.path.basename(pdb_file)}\nError: {error}", flush=True)
+            traceback.print_exc()
 
-    # -------------------------------------------------
-    # TOTAL EXECUTION TIME
-    # -------------------------------------------------
-    total_elapsed = time.perf_counter() - total_start
+    print(f"\n========== SUMMARY ==========\nTotal PDB files: {len(pdb_files)}\n"
+          f"Successful: {len(pdb_files) - failed}\nFailed: {failed}\n"
+          f"Total time: {time.perf_counter() - start:.2f} seconds\n==============================")
 
-    print("\n========== SUMMARY ==========")
-    print(f"Total PDB files: {len(pdb_files)}")
-    print(f"Successful: {successful}")
-    print(f"Failed: {failed}")
-    print(f"Total time: {total_elapsed:.2f} seconds")
-    print("=============================")
+
+if __name__ == "__main__":
+    main()
